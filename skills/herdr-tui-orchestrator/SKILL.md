@@ -24,22 +24,37 @@ Codex command tools can lose Herdr's environment when the app-server daemon is s
 
 Use the resolved IDs as literal arguments in later tool calls when the shell is fresh. Never run bare `herdr` without subcommands. Inspect capabilities via `herdr --help` and `herdr <workspace|tab|pane|agent> --help`.
 
-## Magpie Model Routing
+## Magpie Model Routing and Worker Harness
 
-Keep the current agent as coordinator. Honor explicit worker choices from the user and use the normal launch workflow for workers using a different harness or a native model.
+Keep the current agent as coordinator. Honor explicit worker model and harness choices. Use the normal launch workflow for a model served directly by its vendor.
 
-Before creating a Magpie-routed Codex worker's workspace, run `magpie healthcheck`, `magpie codex`, and `magpie models codex` on the worker's host. Confirm that Magpie is the active Codex model provider. The model list can include local IDs such as `group/review` and remote IDs such as `remote/group/review`. Match the name after `group/` to the assignment, ignoring any gateway prefix during matching. Prefer the conventional names below when available and accept clearly named equivalents from the list.
+Read `~/.config/herdr/herdr-tui-orchestrator.toml` on the coordinator's host. This file is read by the skill and is separate from Herdr's `config.toml`. Each route supplies a full Magpie model ID and a Herdr `--kind`. Use the listed values as written.
 
-| Assignment | Conventional group name |
+```toml
+[routes.coding]
+model = "remote/group/coding"
+harness = "pi"
+```
+
+| Assignment | Route key |
 | --- | --- |
 | Code search, exploration, and research | `fast` |
 | Code changes and their tests | `coding` |
 | Independent review of an implementation | `review` |
 | Difficult design, debugging, or unresolved reasoning | `oracle` |
 
-If the user provides a full group ID, match it exactly. If they provide a group name, resolve it to a unique listed ID. If the gateway is unavailable or matching leaves no clear result, report what is missing or ambiguous. Use another route only if the user has authorized it.
+For automatic dispatch, use the assignment's configured route. Report a missing file, missing route, or invalid entry before creating the workspace. Explicit model or harness choices from the user take precedence. Resolve a user-supplied group name to its unique full catalog ID. When the user supplies a model without a harness, first reuse an unambiguous configured harness for that exact model. Otherwise use the verified model maker's native harness when available, or Pi. An unconfigured routing group defaults to Pi.
 
-In the Codex launch below, substitute `-m "$MODEL"` for `<agent-flags>`, with `MODEL` set to the full ID from the model list, including any gateway prefix. Keep `--no-daemon` and the worktree and inbox arguments. Use the configured reasoning defaults. If the user requests an effort, check the group's available levels in `magpie models codex` or the Codex model picker, then add `-c "model_reasoning_effort=\"$EFFORT\""` for a supported level. Report an unavailable requested level before dispatch. These flags apply to this worker session. Magpie selects members of the chosen group according to its configured routing rules.
+| Model maker or fallback | Herdr `--kind` | Model arguments after `--` |
+| --- | --- | --- |
+| OpenAI | `codex` | `-m "$MODEL"`, plus the Codex startup arguments in step 3 |
+| Anthropic | `claude` | `--model "$MODEL"` |
+| Google | `gemini` | `--model "$MODEL"` |
+| Pi fallback | `pi` | `--provider magpie --model "$MODEL"` |
+
+Before creating the workspace, run `magpie healthcheck` on the worker's host and check that the selected harness is installed, configured for Magpie, and shows the exact `MODEL` in `magpie models <harness>`. For Pi, also verify the exact ID under the `magpie` provider with `pi --list-models "$MODEL"`. Keep any gateway prefix in the launch argument. For a harness outside the table, verify that Herdr supports it and that the CLI supports session-scoped model selection. Report an unavailable configured route before dispatch.
+
+Use the selected harness's configured reasoning defaults. For a user-requested level, validate both the model's advertised levels and the harness's session options. Codex uses `-c "model_reasoning_effort=\"$EFFORT\""`, Claude Code uses `--effort "$EFFORT"`, and Pi uses `--thinking "$EFFORT"`. Report an unsupported level before dispatch.
 
 ## Core Workflow
 
@@ -82,10 +97,8 @@ Unlike `hc run --bg`, `herdr` TUI first provisions a shell pane and then attache
   SPAWN_JSON=$("<skills-dir>/herdr-tui-orchestrator/scripts/herdr-tui-spawn.sh" <type>-<topic> "$STATE_DIR/worktrees/<type>-<topic>" "$ORCHESTRATOR_WORKSPACE")
   PANE_ID=$(printf '%s' "$SPAWN_JSON" | jq -r .pane_id)
 
-  # 2. Start the interactive coding agent inside that shell pane (never pass -p print mode)
-  #    Codex: --kind codex, then -- --no-daemon followed by requested flags
-  #    Claude: --kind claude, then -- --model sonnet --effort medium
-  # Codex linked worktrees share Git metadata outside the sandbox working directory.
+  # 2. Start the selected harness in that pane with its interactive launch flags.
+  # This Codex example includes the linked worktree's shared Git metadata.
   GIT_COMMON=$(git -C "$STATE_DIR/worktrees/<type>-<topic>" rev-parse --path-format=absolute --git-common-dir)
   herdr agent start <type>-<topic> --kind codex --pane "$PANE_ID" -- --no-daemon \
     --add-dir "$GIT_COMMON" --add-dir "$STATE_DIR/status" --add-dir "$STATE_DIR/reports" <agent-flags>
@@ -94,7 +107,7 @@ Unlike `hc run --bg`, `herdr` TUI first provisions a shell pane and then attache
   herdr agent wait <type>-<topic> --until idle --timeout 30000
   herdr agent prompt <type>-<topic> "Use the herdr-tui-worker skill (<skills-dir>/herdr-tui-worker/SKILL.md, e.g. ~/.agents/skills or ~/.gemini/.../skills). Execute $STATE_DIR/tasks/<type>-<topic>.md. No subagents."
   ```
-  *(Pass the exact installed path to `herdr-tui-worker/SKILL.md`. Pass `--machine "<label-or-id>"` before subcommands when targeting a saved remote SSH machine, and inline `herdr-tui-worker` rules if the remote host lacks the skill file.)*
+  *(For a different harness, replace the Codex launch with `herdr agent start <type>-<topic> --kind <kind> --pane "$PANE_ID" -- <harness-flags>`. Check that the worker's permissions cover its worktree, handoff, status, and report paths. Pass the exact installed path to `herdr-tui-worker/SKILL.md`. Pass `--machine "<label-or-id>"` before subcommands when targeting a saved remote SSH machine, and inline `herdr-tui-worker` rules if the remote host lacks the skill file.)*
 
 ### 4. Non-Blocking Monitoring ("Release-to-Idle" Across `claude`, `omp`, `codex`, `agy`)
 - **NEVER block your turn on completion waits:** Running `herdr agent wait <name>` or `herdr pane wait-output` in a foreground tool call—**or** inside an `omp` background bash job (`bg_*` keeps `omp` stuck in `waiting on 1 job` / `working`!) or an open-FD `&` command in `codex`—locks your pane status in `working` and **blocks the user from chatting** (only use `herdr agent wait --until idle --timeout <ms>` for the brief 1–5s startup readiness step above, never `--wait` on `herdr agent prompt`).

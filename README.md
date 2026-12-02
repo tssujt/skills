@@ -8,7 +8,7 @@ Coordinate coding agents in Herdr TUI with isolated worktrees and inbox-based mo
 
 The helpers require Bash 4+, `jq`, and Python 3. On macOS, put GNU `paste` ahead of the system `paste` in `PATH` so the inbox can report why a readiness check failed. Detached monitoring uses `setsid` on macOS.
 
-For Magpie-routed workers, connect Codex to the Magpie gateway and give the routing groups names that indicate their purpose. The skill matches a group by name from `magpie models codex` and passes its full ID, including any remote gateway prefix, to the worker. [Magpie routing groups documentation](https://github.com/yetone/magpie/blob/main/docs/reference.md#routing-groups)
+For Magpie-routed workers, put each role's full model ID and harness in `~/.config/herdr/herdr-tui-orchestrator.toml`. See the route keys and TOML example in the [orchestrator skill](skills/herdr-tui-orchestrator/SKILL.md#magpie-model-routing-and-worker-harness).
 
 The orchestrator includes the upstream MIT license. [xphiwork-dot/herdr-skills at `c1b8c1f`](https://github.com/xphiwork-dot/herdr-skills/tree/c1b8c1f17321dedff3c6009793e0cfc0adc6e380)
 
