@@ -24,7 +24,7 @@
 # Files (under <state-dir>/status/): roster.json, <worker>.json (current state),
 # <worker>.log (append-only "<state> [at=<epoch>]: <summary>" lines), .cursor.json,
 # .watch.pid, .watch.delivered. Watcher log: <state-dir>/logs/inbox-watch.log.
-# Requires bash 4+, jq, and git. Harness-agnostic: it only reads `herdr agent get`.
+# Requires bash 3.2+, jq, and git. Harness-agnostic: it only reads `herdr agent get`.
 set -euo pipefail
 
 die() { echo "herdr-tui-inbox: $*" >&2; exit 1; }
@@ -230,6 +230,7 @@ cmd_read() {
   cf="$dir/status/.cursor.json"
   [ -f "$cf" ] && cursor=$(cat "$cf")
   while IFS= read -r w; do
+    [ -n "$w" ] || continue
     f="$dir/status/$w.json"
     [ -f "$f" ] || { echo "$w (no status file)"; continue; }
     json=$(cat "$f")
@@ -255,7 +256,13 @@ cmd_tail() {
       *) workers+=("$1"); shift ;;
     esac
   done
-  [ "${#workers[@]}" -gt 0 ] || mapfile -t workers < <(roster_workers "$dir")
+  if [ "${#workers[@]}" -eq 0 ]; then
+    [ -f "$dir/status/roster.json" ] || die "no roster at $dir/status/roster.json (run init first)"
+    while IFS= read -r w; do
+      [ -n "$w" ] && workers+=("$w")
+    done < <(roster_workers "$dir")
+  fi
+  [ "${#workers[@]}" -gt 0 ] || return 0
   for w in "${workers[@]}"; do
     echo "== $w"
     if [ -f "$dir/status/$w.log" ]; then
@@ -305,8 +312,47 @@ cmd_watch() {
         bash "$(realpath "$0")" "${args[@]}"
       return
     fi
-    nohup setsid bash "$0" "${args[@]}" </dev/null >>"$log" 2>&1 &
-    echo "watcher started (pid $!, log $log)"
+    local pid=''
+    if command -v setsid >/dev/null 2>&1; then
+      nohup setsid "${BASH:-bash}" "$0" "${args[@]}" </dev/null >>"$log" 2>&1 &
+      pid=$!
+    elif command -v python3 >/dev/null 2>&1 && pid=$(python3 -c '
+import signal, subprocess, sys
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+with open(sys.argv[1], "ab") as logf:
+    p = subprocess.Popen(
+        sys.argv[2:],
+        stdin=subprocess.DEVNULL,
+        stdout=logf,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+print(p.pid)
+' "$log" "${BASH:-bash}" "$0" "${args[@]}" 2>/dev/null); then
+      :
+    elif command -v perl >/dev/null 2>&1 && pid=$(perl -MPOSIX=setsid -e '
+my ($log, @cmd) = @ARGV;
+my $pid = fork();
+die "fork failed: $!" unless defined $pid;
+if ($pid > 0) {
+  print "$pid\n";
+  exit 0;
+}
+setsid() or die "setsid failed: $!";
+$SIG{HUP} = "IGNORE";
+open STDIN, "<", "/dev/null" or die $!;
+open STDOUT, ">>", $log or die $!;
+open STDERR, ">&STDOUT" or die $!;
+POSIX::close($_) for 3..64;
+exec @cmd or die "exec failed: $!";
+' "$log" "${BASH:-bash}" "$0" "${args[@]}" 2>/dev/null); then
+      :
+    else
+      nohup "${BASH:-bash}" "$0" "${args[@]}" </dev/null >>"$log" 2>&1 &
+      pid=$!
+    fi
+    echo "watcher started (pid $pid, log $log)"
     return
   fi
 
@@ -321,16 +367,80 @@ cmd_watch() {
   logp() { printf '%s %s\n' "$(date -Iseconds 2>/dev/null || date)" "$*"; }
   logp "watching $dir (interval ${interval}s, stall ${stall}m, each=$each)"
 
-  declare -A idle_since=() pane_prev=() queued=()
-  local order=() deadline=$(( $(date +%s) + maxh * 3600 ))
-  local orch w f json st seq needs a now all key msg sig nworkers
+  # Bash 3.2 lacks associative arrays; keep small per-worker maps and queued items in parallel arrays.
+  local idle_keys=() idle_vals=() pane_keys=() pane_vals=()
+  local order=() order_msgs=() deadline=$(( $(date +%s) + maxh * 3600 ))
+  local orch w f json st st_upper seq needs a now all msg sig nworkers item prev_pane idle_at
+
+  pane_prev_get() {
+    local i
+    for ((i = 0; i < ${#pane_keys[@]}; i++)); do
+      if [ "${pane_keys[$i]}" = "$1" ]; then
+        prev_pane=${pane_vals[$i]}
+        return 0
+      fi
+    done
+    prev_pane=''
+  }
+
+  pane_prev_set() {
+    local i
+    for ((i = 0; i < ${#pane_keys[@]}; i++)); do
+      if [ "${pane_keys[$i]}" = "$1" ]; then
+        pane_vals[$i]=$2
+        return 0
+      fi
+    done
+    pane_keys+=("$1")
+    pane_vals+=("$2")
+  }
+
+  idle_since_get() {
+    local i
+    for ((i = 0; i < ${#idle_keys[@]}; i++)); do
+      if [ "${idle_keys[$i]}" = "$1" ]; then
+        idle_at=${idle_vals[$i]}
+        [ -n "$idle_at" ] && return 0
+        return 1
+      fi
+    done
+    idle_at=''
+    return 1
+  }
+
+  idle_since_set() {
+    local i
+    for ((i = 0; i < ${#idle_keys[@]}; i++)); do
+      if [ "${idle_keys[$i]}" = "$1" ]; then
+        idle_vals[$i]=$2
+        return 0
+      fi
+    done
+    idle_keys+=("$1")
+    idle_vals+=("$2")
+  }
+
+  idle_since_unset() {
+    local i
+    for ((i = 0; i < ${#idle_keys[@]}; i++)); do
+      if [ "${idle_keys[$i]}" = "$1" ]; then
+        idle_vals[$i]=''
+        return 0
+      fi
+    done
+  }
 
   enqueue() {
-    grep -qxF "$1" "$dl" && return 0
-    [ -n "${queued[$1]+x}" ] && return 0
-    queued[$1]=$2
-    order+=("$1")
-    logp "queued: $2"
+    local k=$1 m=$2 existing
+    grep -qxF "$k" "$dl" && return 0
+    if [ "${#order[@]}" -gt 0 ]; then
+      for existing in "${order[@]}"; do
+        [ "$existing" = "$k" ] && return 0
+      done
+    fi
+    order+=("$k")
+    order_msgs+=("$m")
+    logp "queued: $m"
   }
 
   while :; do
@@ -339,6 +449,7 @@ cmd_watch() {
     orch=$(roster_orchestrator "$dir")
     all=1; sig=''; nworkers=0
     while IFS= read -r w; do
+      [ -n "$w" ] || continue
       nworkers=$((nworkers + 1))
       f="$dir/status/$w.json"
       [ -f "$f" ] || { all=0; continue; }
@@ -349,11 +460,15 @@ cmd_watch() {
       a=$(agent_status "$w")
       sig+="$w:$seq;"
       # A pane held on a permission or trust prompt for two ticks.
-      if [ "$a" = blocked ] && [ "${pane_prev[$w]:-}" = blocked ]; then
+      pane_prev_get "$w"
+      if [ "$a" = blocked ] && [ "$prev_pane" = blocked ]; then
         enqueue "pane-blocked:$w:$seq" "$w pane is waiting for input (permission prompt?)"
       fi
-      pane_prev[$w]=$a
-      [ -n "$needs" ] && enqueue "needs:$w:$seq" "$w ${st^^} needs: $needs"
+      pane_prev_set "$w" "$a"
+      if [ -n "$needs" ]; then
+        st_upper=$(printf '%s' "$st" | LC_ALL=C tr 'a-z' 'A-Z')
+        enqueue "needs:$w:$seq" "$w $st_upper needs: $needs"
+      fi
       # A missing agent is not settled, even if it last reported complete.
       # Let it use the same delayed missing-pane wake as unfinished agents.
       if [ "$st" = complete ] && [ "$a" != missing ]; then
@@ -362,13 +477,16 @@ cmd_watch() {
         else
           all=0  # The live agent is not settled yet.
         fi
-        unset "idle_since[$w]"
+        idle_since_unset "$w"
         continue
       fi
       all=0
       if settled "$a" || [ "$a" = missing ]; then
-        idle_since[$w]=${idle_since[$w]:-$now}
-        if [ $(( now - idle_since[$w] )) -ge $(( stall * 60 )) ]; then
+        if ! idle_since_get "$w"; then
+          idle_at=$now
+          idle_since_set "$w" "$now"
+        fi
+        if [ $(( now - idle_at )) -ge $(( stall * 60 )) ]; then
           if [ "$a" = missing ]; then
             enqueue "missing:$w:$seq" "$w agent not found but status=$st"
           else
@@ -376,7 +494,7 @@ cmd_watch() {
           fi
         fi
       else
-        unset "idle_since[$w]"
+        idle_since_unset "$w"
       fi
     done < <(roster_workers "$dir")
 
@@ -388,12 +506,12 @@ cmd_watch() {
       a=$(agent_status "$orch")
       if settled "$a"; then
         msg=''
-        for key in "${order[@]}"; do msg+="${msg:+; }${queued[$key]}"; done
+        for item in "${order_msgs[@]}"; do msg+="${msg:+; }$item"; done
         msg="[herdr-inbox] ${#order[@]} update(s): ${msg:0:600}. Run: $0 read $dir"
         if herdr agent prompt "$orch" "$msg" >/dev/null 2>&1; then
           printf '%s\n' "${order[@]}" >>"$dl"
           logp "woke $orch: $msg"
-          queued=(); order=()
+          order=(); order_msgs=()
         else
           logp "prompt to $orch failed; will retry"
         fi
@@ -413,7 +531,12 @@ cmd_gate() {
   local dir=$1 rc=0 w f json problems a
   shift
   local workers=("$@")
-  [ "${#workers[@]}" -gt 0 ] || mapfile -t workers < <(roster_workers "$dir")
+  if [ "${#workers[@]}" -eq 0 ]; then
+    [ -f "$dir/status/roster.json" ] || die "no roster at $dir/status/roster.json (run init first)"
+    while IFS= read -r w; do
+      [ -n "$w" ] && workers+=("$w")
+    done < <(roster_workers "$dir")
+  fi
   [ "${#workers[@]}" -gt 0 ] || die "no workers to gate"
   for w in "${workers[@]}"; do
     f="$dir/status/$w.json"
@@ -425,7 +548,7 @@ cmd_gate() {
     if [ -z "$problems" ]; then
       echo "OK   $w rev=$(jq -r '.rev' <<<"$json")"
     else
-      echo "FAIL $w: $(paste -sd ';' <<<"$problems" | sed 's/;/; /g')"
+      echo "FAIL $w: $(paste -sd ';' - <<<"$problems" | sed 's/;/; /g')"
       rc=1
     fi
   done
