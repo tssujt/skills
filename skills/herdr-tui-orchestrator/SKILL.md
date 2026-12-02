@@ -26,7 +26,7 @@ Use the resolved IDs as literal arguments in later tool calls when the shell is 
 
 ## Magpie Model Routing and Worker Harness
 
-Keep the current agent as coordinator. Honor explicit worker model and harness choices. Use the normal launch workflow for a model served directly by its vendor.
+The current agent coordinates the task. Configure model routes only for workers. Honor explicit worker model and harness choices. Use the normal launch workflow for a model served directly by its vendor.
 
 Read `~/.config/herdr/herdr-tui-orchestrator.toml` on the coordinator's host. This file is read by the skill and is separate from Herdr's `config.toml`. Each route supplies a full Magpie model ID and a Herdr `--kind`. Use the listed values as written.
 
@@ -36,12 +36,16 @@ model = "remote/group/coding"
 harness = "pi"
 ```
 
-| Assignment | Route key |
+Before dispatch, identify the work the request needs and select each role whose conditions apply. State the assignments and dependencies briefly. Revisit the plan when a worker reports a blocker or produces a revision for review. Honor the user's scope and explicit delegation choices.
+
+| Route | When to dispatch and what the worker delivers |
 | --- | --- |
-| Code search, exploration, and research | `fast` |
-| Code changes and their tests | `coding` |
-| Independent review of an implementation | `review` |
-| Difficult design, debugging, or unresolved reasoning | `oracle` |
+| `fast` | Dispatch when the task needs a substantive investigation, such as tracing a producer and consumer across repositories or locating the first divergence in competing code paths. Ask for source locations and the contract or behavior they establish. A known-file lookup can stay with its owner. |
+| `coding` | Dispatch implementation and regression tests once the expected behavior and file ownership are clear. Give independent changes separate owners when they can proceed concurrently. |
+| `review` | Dispatch a fresh reviewer for an explicit review request or when a change affects an external contract, stored data, fallback or error behavior, or integration across components. Give the reviewer the base and candidate revisions, the expected behavior, and a read-only assignment. Return actionable findings to the implementation owner and have the reviewer check affected fixes. |
+| `oracle` | Dispatch when a design choice has competing constraints, evidence supports conflicting interpretations, or debugging remains blocked after focused checks. Give the worker the decision or failure, evidence already gathered, and alternatives considered. Use its recommendation to unblock the owner. |
+
+Start independent assignments together. If one needs another's evidence or commit, record it in the plan and dispatch it as soon as that input exists. For example, when adding an API parameter backed by another repository's data, have `fast` establish the producer contract, `coding` implement against it, and `review` inspect the resulting diff. Bring in `oracle` if the contract leaves a design question unresolved. A research-only request can finish with the `fast` report.
 
 For automatic dispatch, use the assignment's configured route. Report a missing file, missing route, or invalid entry before creating the workspace. Explicit model or harness choices from the user take precedence. Resolve a user-supplied group name to its unique full catalog ID. When the user supplies a model without a harness, first reuse an unambiguous configured harness for that exact model. Otherwise use the verified model maker's native harness when available, or Pi. An unconfigured routing group defaults to Pi.
 
@@ -130,7 +134,7 @@ Unlike `hc run --bg`, `herdr` TUI first provisions a shell pane and then attache
 - Workers record `working`, `blocked` (with `--needs`), or `complete` with their tested revision, checks, pending items, and a one-line summary. `write complete` refuses while checks are pending or failed, tracked files are uncommitted, or the report is missing or older than the current round. On a handoff between workers, name the receiving owner and keep the check pending until that owner acknowledges it. A worker's `complete` covers its assigned scope only.
 - **Readiness gate (mandatory):** Before any user-facing "done", "ready", or "complete" claim, run `"$INBOX" gate "$STATE_DIR"`. It exits 0 only when every assigned worker is `complete`, its agent is idle, its status `rev` is the worktree HEAD with no uncommitted tracked changes, nothing is pending, and its report is current. If it fails, report verification as pending and ask the failing workers what remains. A passing gate covers worker scope only; integrated checks below still apply.
 - Track delivery separately: local commit, pushed branch, open PR, and merge are observable milestones. Publishing a PR while checks run is fine when authorized. Say which revision was published, which checks passed, and which checks are pending, failed, or blocked with their owners.
-- Call the result ready for review or complete only after verifying all assigned reports, the integrated revision and required checks, and any requested remote delivery. Match evidence to the delivered SHA (or verified identical tree for content checks). Report baseline failures and explicit user-accepted exceptions. When the integrated code changes, rerun affected checks before closing them.
+- Before declaring the task complete, check the dispatch plan for dependent assignments that became actionable, including review of the candidate revision. The inbox gate covers workers already registered. Before reporting readiness or completion, verify all assigned reports, the integrated revision and required checks, and any requested remote delivery. Match evidence to the delivered SHA (or verified identical tree for content checks). Report baseline failures and explicit user-accepted exceptions. When the integrated code changes, rerun affected checks before closing them.
 
 Example user update: “PR #42 was updated to `abc123`. Production build passed. The workspace worker is checking mobile dialogs on that build. Review readiness is pending.”
 
