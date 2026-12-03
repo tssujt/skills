@@ -86,13 +86,23 @@ Use the selected harness's configured reasoning defaults. For a user-requested l
   - **Worker workspace label:** `└ <type>-<topic>` (set by `herdr-tui-spawn.sh`; the `└ ` prefix marks it as a child of the orchestrator's workspace in the sidebar).
 - **Centralized project state & worktree root (`${XDG_STATE_HOME:-$HOME/.local/state}/herdr/<project-slug>/`):**
   - `worktrees/<worker-name>/` — isolated `git worktree` checkouts (1:1 match with agent `<name>`).
-  - `tasks/<worker-name>.md` — durable handoff specs (see [handoff-template.md](./references/handoff-template.md)).
-  - `reports/<worker-name>.md` — verified worker completion summaries.
+  - `tasks/<task>/<claim>.md` — durable handoff for one assignment (see [handoff-template.md](./references/handoff-template.md)). The initial worker name is the stable task key.
+  - `reports/<task>/<claim>.md` — completion report for that assignment.
   - `assets/<worker-name>-*.png` — user-provided screenshots/reference images. Always copy user images here (never into a git worktree) and pass the path in the handoff spec or prompt.
   - `status/` — worker status inbox written by `herdr-tui-inbox.sh`: `roster.json`, `<worker-name>.json` (current state), `<worker-name>.log` (append-only, tail-friendly).
   - `locks/<resource>.lock` and `logs/` — shared GPU/resource locks and detached logs.
 
 ### 3. Spawn Worker Subtree Workspaces & Start Tracked Agents
+Before prompting a worker, initialize its task and capture the claim for the handoff:
+
+```sh
+INBOX="<skills-dir>/herdr-tui-orchestrator/scripts/herdr-tui-inbox.sh"
+"$INBOX" init "$STATE_DIR" "$ORCHESTRATOR_PANE" "$TASK"
+CLAIM=$(jq -er .claim "$STATE_DIR/status/$TASK.json")
+```
+
+`init` preserves existing assignments. For new work on an existing task, use `reopen` below. Fill in the literal claim, status command, worktree and report path in `tasks/$TASK/$CLAIM.md` before dispatch. Give the worker that exact path. Workers and their background monitors keep the claim from that handoff for every update. A rejected claim ends that assignment.
+
 Unlike `hc run --bg`, `herdr` TUI first provisions a shell pane and then attaches lifecycle tracking via `herdr agent start`:
 - **One child workspace per worker, nested under yours (default):** Use the bundled [herdr-tui-spawn.sh](./scripts/herdr-tui-spawn.sh). It runs `herdr workspace create --no-focus` with label `└ <worker-name>`, then reorders it directly below the orchestrator's workspace (`$ORCHESTRATOR_WORKSPACE`, after any existing `└ ` siblings) via the raw-socket `workspace.move` request (the CLI has no `workspace move`). Focus is never stolen. If the move fails (herdr protocol < 16), the worker still runs at the end of the sidebar and a warning is printed.
 - **Do not** use `herdr tab create` in your own workspace for workers. Only use `herdr pane split "$ORCHESTRATOR_PANE" --direction right --no-focus` when the user explicitly asks for side-by-side splits.
@@ -109,28 +119,27 @@ Unlike `hc run --bg`, `herdr` TUI first provisions a shell pane and then attache
 
   # 3. Wait briefly ONLY for startup readiness (idle; accept workspace trust prompt via send-keys enter if blocked), then submit
   herdr agent wait <type>-<topic> --until idle --timeout 30000
-  herdr agent prompt <type>-<topic> "Use the herdr-tui-worker skill (<skills-dir>/herdr-tui-worker/SKILL.md, e.g. ~/.agents/skills or ~/.gemini/.../skills). Execute $STATE_DIR/tasks/<type>-<topic>.md. No subagents."
+  herdr agent prompt <type>-<topic> "Use herdr-tui-worker. Execute $STATE_DIR/tasks/$TASK/$CLAIM.md using its exact status command and report path. No subagents."
   ```
   *(For a different harness, replace the Codex launch with `herdr agent start <type>-<topic> --kind <kind> --pane "$PANE_ID" -- <harness-flags>`. Check that the worker's permissions cover its worktree, handoff, status, and report paths. Pass the exact installed path to `herdr-tui-worker/SKILL.md`. Pass `--machine "<label-or-id>"` before subcommands when targeting a saved remote SSH machine, and inline `herdr-tui-worker` rules if the remote host lacks the skill file.)*
 
 ### 4. Non-Blocking Monitoring ("Release-to-Idle" Across `claude`, `omp`, `codex`, `agy`)
 - **NEVER block your turn on completion waits:** Running `herdr agent wait <name>` or `herdr pane wait-output` in a foreground tool call—**or** inside an `omp` background bash job (`bg_*` keeps `omp` stuck in `waiting on 1 job` / `working`!) or an open-FD `&` command in `codex`—locks your pane status in `working` and **blocks the user from chatting** (only use `herdr agent wait --until idle --timeout <ms>` for the brief 1–5s startup readiness step above, never `--wait` on `herdr agent prompt`).
 - **End your turn immediately after dispatch (`idle`):** All four CLIs (`claude`, `omp`, `codex`, `agy`) wake automatically via PTY input when `herdr agent prompt` submits text while `idle`:
-  1. **Default: status inbox + LLM-free watcher ([herdr-tui-inbox.sh](./scripts/herdr-tui-inbox.sh)).** Workers write their status to files and never prompt you for progress. A detached shell watcher decides when you need to wake. Start both once at dispatch, after the handoff specs exist and before ending your turn:
+  1. **Default: status inbox + LLM-free watcher ([herdr-tui-inbox.sh](./scripts/herdr-tui-inbox.sh)).** Start the watcher on the initialized roster at dispatch:
      ```sh
-     INBOX="<skills-dir>/herdr-tui-orchestrator/scripts/herdr-tui-inbox.sh"
-     "$INBOX" init "$STATE_DIR" "$ORCHESTRATOR_PANE" <worker-1> <worker-2>   # roster + status/<worker>.{json,log}
      "$INBOX" watch "$STATE_DIR" --detach            # nohup setsid, closed FDs; returns at once in every CLI
      ```
      The watcher checks `status/*.json` and `herdr agent get` every 15s. It sends you **one line** only when a worker is `blocked` or sets `needs`, a worker pane waits on a permission prompt, a worker is idle 20m+ while its status still says working (stalled, interrupted, or never wrote status), a worker agent remains missing for the stall threshold (20m by default, even if its last status was `complete`), or every worker is `complete` **and** idle (`--each` also wakes per completed worker). Wakes queue while you are busy and are delivered once you are idle. Progress never wakes you. The watcher exits after the all-complete wake; restart it after a follow-up.
   2. **Reading updates (cheap):** `"$INBOX" read "$STATE_DIR"` prints one line per worker that changed since your last read, or `no changes`. `"$INBOX" tail "$STATE_DIR" [worker] -n 3` prints the last status lines (`working [at=<epoch>] rev=abc123: <summary>`), like `tail -3 status/<worker>.log | cut -c1-300`. Use `read --all` for a full snapshot. Never poll in a loop yourself.
   3. **CLI-Native Timers (`agy` & `claude` only — never `omp` `bg_*` or `codex`):** In `agy` (`schedule`) or `claude` (`ScheduleWakeup` / `CronCreate` / `run_in_background`), you may add a native out-of-turn timer that lets your turn finish to `idle`. It is optional; the watcher already works in every CLI.
 - **Inspect & steer when woken:** Start with `read` / `tail`. Go deeper only when needed: `herdr agent get <name>`, `herdr agent read <name> --source recent`, or `herdr pane read "<pane_id>" --lines 80` (`herdr agent explain <name>` to debug state detection). For long-running builds/GPU jobs and `esc` mid-flight steering, follow [long-running-jobs.md](./references/long-running-jobs.md).
-- **Verify every worker claim:** Always verify `<state-dir>/reports/<worker-name>.md`, `git status --short`, `git diff <base> --stat`, test/link/row counts, and remote SHAs before reporting completion.
+- **Verify every worker claim:** Verify the report for the active claim, `git status --short`, `git diff <base> --stat`, test/link/row counts, and remote SHAs before reporting completion.
 
 #### Worker reports and user updates
 
-- At dispatch, record each named worker, its acceptance checks, and who owns verification on the integrated revision. Put the inbox path and `write` command in each handoff. For a follow-up, update the handoff, run `"$INBOX" reopen "$STATE_DIR" <worker> "<reason>"` **before** prompting the worker, and restart the watcher.
+- Record the worker, acceptance checks and integrated verification owner in each handoff. For a follow-up with a settled worker, capture `CLAIM=$("$INBOX" reopen "$STATE_DIR" "$TASK" "<reason>")`. For a replacement, append `--agent "$REPLACEMENT"` to that command and use a fresh branch and worktree under the replacement's name, starting at the last verified commit. Write a new claim-specific handoff before prompting the assigned agent, then restart the watcher. Leave previous handoffs and reports in place.
+- Existing tokenless assignments keep their original commands and `reports/<worker>.md` until `reopen` issues their first claim. Before migrating a running assignment, ensure all participants use this inbox version and retire old monitors that invoke an older script or write status directly.
 - Workers record `working`, `blocked` (with `--needs`), or `complete` with their tested revision, checks, pending items, and a one-line summary. `write complete` refuses while checks are pending or failed, tracked files are uncommitted, or the report is missing or older than the current round. On a handoff between workers, name the receiving owner and keep the check pending until that owner acknowledges it. A worker's `complete` covers its assigned scope only.
 - **Readiness gate (mandatory):** Before any user-facing "done", "ready", or "complete" claim, run `"$INBOX" gate "$STATE_DIR"`. It exits 0 only when every assigned worker is `complete`, its agent is idle, its status `rev` is the worktree HEAD with no uncommitted tracked changes, nothing is pending, and its report is current. If it fails, report verification as pending and ask the failing workers what remains. A passing gate covers worker scope only; integrated checks below still apply.
 - Track delivery separately: local commit, pushed branch, open PR, and merge are observable milestones. Publishing a PR while checks run is fine when authorized. Say which revision was published, which checks passed, and which checks are pending, failed, or blocked with their owners.

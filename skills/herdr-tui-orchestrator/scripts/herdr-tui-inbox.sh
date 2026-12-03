@@ -9,12 +9,13 @@
 # Usage:
 #   herdr-tui-inbox.sh init   <state-dir> <orchestrator-target> <worker> [worker ...]
 #   herdr-tui-inbox.sh write  <state-dir> <worker> <working|blocked|complete> [options]
+#       --claim TOKEN         claim from the coordinator's handoff
 #       --summary TEXT        one line, <= 200 chars (also appended to <worker>.log)
 #       --check NAME=VALUE    VALUE: pass|pending|fail|baseline|skipped (repeatable, merged)
 #       --pending TEXT        outstanding item with owner (repeatable; replaces the list)
 #       --needs TEXT          decision or dependency that would unblock you
 #       --rev SHA             tested revision (default: HEAD of the current worktree)
-#   herdr-tui-inbox.sh reopen <state-dir> <worker> [reason]
+#   herdr-tui-inbox.sh reopen <state-dir> <worker> [reason] [--agent NAME]
 #   herdr-tui-inbox.sh read   <state-dir> [--all]
 #   herdr-tui-inbox.sh tail   <state-dir> [worker ...] [-n LINES]
 #   herdr-tui-inbox.sh watch  <state-dir> [--detach] [--interval SEC] [--stall-min MIN] [--each] [--max-hours H]
@@ -24,7 +25,7 @@
 # Files (under <state-dir>/status/): roster.json, <worker>.json (current state),
 # <worker>.log (append-only "<state> [at=<epoch>]: <summary>" lines), .cursor.json,
 # .watch.pid, .watch.delivered. Watcher log: <state-dir>/logs/inbox-watch.log.
-# Requires bash 3.2+, jq, and git. Harness-agnostic: it only reads `herdr agent get`.
+# Requires bash, jq, git and Python 3.
 set -euo pipefail
 
 die() { echo "herdr-tui-inbox: $*" >&2; exit 1; }
@@ -42,6 +43,10 @@ atomic_write() {
 }
 
 mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
+
+report_digest() {
+  python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$1"
+}
 
 roster_workers() {
   local r="$1/status/roster.json"
@@ -70,7 +75,7 @@ append_log() {
 # Emits one problem per line for a status JSON; empty output means ready.
 # Pane state is checked separately by `gate`.
 status_problems() {
-  local dir=$1 json=$2 w st rev wt since rf
+  local dir=$1 json=$2 w st rev wt since rf claim
   w=$(jq -r '.worker' <<<"$json")
   st=$(jq -r '.state' <<<"$json")
   [ "$st" = complete ] || echo "state=$st"
@@ -104,10 +109,19 @@ status_problems() {
   fi
   since=$(jq -r '.working_since // 0' <<<"$json")
   rf="$dir/reports/$w.md"
+  claim=$(jq -r '.claim // empty' <<<"$json")
+  if [ -n "$claim" ]; then
+    rf="$dir/reports/$w/$claim.md"
+  fi
   if [ ! -f "$rf" ]; then
-    echo "no report at reports/$w.md"
+    echo "no report at $rf"
   elif [ "$(mtime "$rf")" -lt "$since" ]; then
     echo "report older than the current round"
+  elif [ -n "$claim" ] && [ "$st" = complete ]; then
+    local digest
+    if ! digest=$(report_digest "$rf") || [ "$digest" != "$(jq -r '.report_sha256 // empty' <<<"$json")" ]; then
+      echo "report differs from the accepted completion"
+    fi
   fi
 }
 
@@ -125,7 +139,7 @@ build_status() {
     --arg needs "$needs" --arg rev "$rev" --arg top "$top" --argjson checks "$checks" \
     --argjson pending "$pending" --argjson now "$now" --argjson reset "$reset" '
     ($p.state // "") as $ps
-    | {worker: $w, state: $s,
+    | {worker: $w, state: $s, claim: $p.claim, agent: ($p.agent // $w),
        rev: (if $rev == "" then ($p.rev // "") else $rev end),
        worktree: (if $top == "" or $s == "reopened" then ($p.worktree // "") else $top end),
        checks: ((if $reset == 1 then {} else ($p.checks // {}) end) + $checks),
@@ -143,6 +157,17 @@ save_status() {
   append_log "$dir" "$json"
 }
 
+new_claim() {
+  local dir=$1 worker=$2 state=$3 reason=$4 agent=$5 claim json
+  claim=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
+  mkdir -p "$dir/tasks/$worker" "$dir/reports/$worker"
+  json=$(cd / && build_status "$dir" "$worker" "$state" "$reason" "" "" '{}' '[]' 1)
+  json=$(jq --arg claim "$claim" --arg agent "$agent" \
+    '.claim = $claim | .agent = $agent | .rev = "" | .worktree = ""' <<<"$json")
+  save_status "$dir" "$json"
+  echo "$claim"
+}
+
 cmd_init() {
   [ $# -ge 3 ] || usage
   local dir=$1 orch=$2 existing='[]' w
@@ -154,21 +179,22 @@ cmd_init() {
     --args "$@" | atomic_write "$dir/status/roster.json"
   for w in "$@"; do
     [ -f "$dir/status/$w.json" ] && continue
-    save_status "$dir" "$(cd / && build_status "$dir" "$w" assigned "assigned" "" "" '{}' '[]' 1)"
+    new_claim "$dir" "$w" assigned assigned "$w" >/dev/null
   done
   echo "roster: $(jq -c . "$dir/status/roster.json")"
 }
 
 cmd_write() {
   [ $# -ge 3 ] || usage
-  local dir=$1 w=$2 state=$3 summary='' needs='' rev='' checks='{}' pending=null k v
+  local dir=$1 w=$2 state=$3 summary='' needs='' rev='' checks='{}' pending=null k v claim='' current
   shift 3
   valid_name "$w"
   case $state in working|blocked|complete) ;; *) die "state must be working, blocked or complete";; esac
-  [ -d "$dir/status" ] || die "no status dir under $dir (orchestrator runs init)"
+  [ -f "$dir/status/$w.json" ] || die "no assignment for $w (orchestrator runs init)"
   while [ $# -gt 0 ]; do
     [ $# -ge 2 ] || die "missing value for $1"
     case $1 in
+      --claim) claim=$2 ;;
       --summary) summary=$2 ;;
       --needs) needs=$2 ;;
       --rev) rev=$2 ;;
@@ -184,11 +210,19 @@ cmd_write() {
     esac
     shift 2
   done
+  current=$(jq -er '.claim // ""' "$dir/status/$w.json")
+  [ "$claim" = "$current" ] || die "claim mismatch for $w; stop and contact the coordinator"
   [ "$state" = complete ] && [ "$pending" = null ] && pending='[]'
   [ "$state" = blocked ] && [ -z "$needs" ] && die "blocked needs --needs \"<what would unblock you>\""
   local json problems
   json=$(build_status "$dir" "$w" "$state" "$summary" "$needs" "$rev" "$checks" "$pending")
   if [ "$state" = complete ]; then
+    if [ -n "$current" ]; then
+      local report="$dir/reports/$w/$current.md" digest
+      [ -f "$report" ] || die "no report at $report"
+      digest=$(report_digest "$report")
+      json=$(jq --arg digest "$digest" '.report_sha256 = $digest' <<<"$json")
+    fi
     problems=$(status_problems "$dir" "$json")
     if [ -n "$problems" ]; then
       echo "refusing complete for $w:" >&2
@@ -202,13 +236,17 @@ cmd_write() {
 
 cmd_reopen() {
   [ $# -ge 2 ] || usage
-  local dir=$1 w=$2 reason=${3:-follow-up}
+  local dir=$1 w=$2 reason=${3:-follow-up} agent
   valid_name "$w"
+  if [ $# -gt 3 ]; then
+    [ $# -eq 5 ] && [ "$4" = --agent ] || usage
+    valid_name "$5"
+  fi
   if ! jq -e --arg w "$w" '.workers | index($w)' "$dir/status/roster.json" >/dev/null 2>&1; then
     cmd_init "$dir" "$(roster_orchestrator "$dir")" "$w" >/dev/null
   fi
-  save_status "$dir" "$(cd / && build_status "$dir" "$w" reopened "$reason" "" "" '{}' '[]' 1)"
-  echo "$w reopened: $reason"
+  agent=$(jq -r '.agent // .worker' "$dir/status/$w.json")
+  new_claim "$dir" "$w" reopened "$reason" "${5:-$agent}"
 }
 
 format_line() {
@@ -237,7 +275,7 @@ cmd_read() {
     seq=$(jq -r '.seq' <<<"$json")
     cur=$(jq -r --arg w "$w" '.[$w] // -1' <<<"$cursor")
     if [ "$all" = 1 ] || [ "$seq" -gt "$cur" ]; then
-      format_line "$json" "$(agent_status "$w")"
+      format_line "$json" "$(agent_status "$(jq -r '.agent // .worker' <<<"$json")")"
       n=$((n + 1))
     fi
     cursor=$(jq -c --arg w "$w" --argjson s "$seq" '.[$w] = $s' <<<"$cursor")
@@ -457,7 +495,7 @@ exec @cmd or die "exec failed: $!";
       st=$(jq -r '.state' <<<"$json")
       seq=$(jq -r '.seq' <<<"$json")
       needs=$(jq -r '.needs // ""' <<<"$json")
-      a=$(agent_status "$w")
+      a=$(agent_status "$(jq -r '.agent // .worker' <<<"$json")")
       sig+="$w:$seq;"
       # A pane held on a permission or trust prompt for two ticks.
       pane_prev_get "$w"
@@ -543,7 +581,7 @@ cmd_gate() {
     if [ ! -f "$f" ]; then echo "FAIL $w: no status file"; rc=1; continue; fi
     json=$(cat "$f")
     problems=$(status_problems "$dir" "$json")
-    a=$(agent_status "$w")
+    a=$(agent_status "$(jq -r '.agent // .worker' <<<"$json")")
     settled "$a" || problems+="${problems:+$'\n'}agent is $a (still running or unreachable)"
     if [ -z "$problems" ]; then
       echo "OK   $w rev=$(jq -r '.rev' <<<"$json")"
@@ -564,6 +602,16 @@ main() {
   [ $# -ge 1 ] || usage
   local cmd=$1
   shift
+  case $cmd in
+    init|write|reopen|gate)
+      [ $# -ge 1 ] || usage
+      if [ "$cmd" = init ]; then mkdir -p "$1/status"; fi
+      [ -d "$1/status" ] || die "no status dir under $1 (orchestrator runs init)"
+      set -- "$(cd -- "$1" && pwd -P)" "${@:2}"
+      exec 9>>"$1/status/.claims.lock"
+      python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+      ;;
+  esac
   case $cmd in
     init) cmd_init "$@" ;;
     write) cmd_write "$@" ;;
