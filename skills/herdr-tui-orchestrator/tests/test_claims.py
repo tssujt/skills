@@ -3,7 +3,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 
@@ -95,3 +97,57 @@ class InboxClaims(unittest.TestCase):
         self.report(claim).write_text("current evidence")
         self.run_inbox("write", "worker", "complete", "--claim", claim)
         self.run_inbox("gate")
+
+    def test_watcher_recovers_after_process_dies_with_unrecorded_effect(self):
+        claim = self.status()["claim"]
+        (self.state / "tasks/worker" / f"{claim}.md").write_text(f"append once using {claim}")
+        self.run_inbox("arm", "worker", claim, str(self.original), "parent-ws", "pi", "--", "--model", "test")
+        self.run_inbox("write", "worker", "working", "--claim", claim)
+        worker = subprocess.Popen(
+            ["bash", "-c", '"$1" step "$2" worker "$3" begin append && echo once >> "$2/effects" && '
+             'echo ready && exec sleep 60', "test", str(INBOX), str(self.state), claim],
+            stdout=subprocess.PIPE, text=True)
+        fixture = Path(__file__).with_name("recovery_herdr.py")
+        (self.root / "herdr").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fixture}" "$@"\n')
+        self.env.update(TEST_INBOX=str(INBOX), TEST_STATE=str(self.state), HERDR_SOCKET_PATH="")
+        (self.state / "pid").write_text(str(worker.pid))
+        watcher = subprocess.Popen([INBOX, "watch", self.state, "--interval", "0.1", "--stall-min", "0"],
+                                   cwd=self.original, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True)
+        try:
+            self.assertEqual(worker.stdout.readline().strip(), "append started")
+            self.assertEqual(worker.stdout.readline().strip(), "ready")
+            deadline = time.monotonic() + 10
+            while not (self.state / "observed-live").exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            self.assertEqual(self.status()["claim"], claim)
+            worker.kill()
+            worker.wait()
+            log, _ = watcher.communicate(timeout=20)
+        finally:
+            worker.kill()
+            worker.communicate()
+            watcher.terminate()
+            watcher.communicate()
+        self.assertEqual(watcher.returncode, 0, log)
+        self.assertIn("automatically reassigned", log)
+        self.assertNotEqual(self.status()["claim"], claim)
+        self.assertEqual(self.status()["state"], "complete")
+        self.assertEqual((self.state / "effects").read_text(), "once\n")
+        self.assertEqual(self.status()["steps"]["append"]["state"], "done")
+        self.assertEqual(json.loads((self.state / "replacement.json").read_text())["args"][-2:], ["--model", "test"])
+        self.run_inbox("gate")
+
+    def test_uncertain_step_and_registry_error_do_not_authorize_replay(self):
+        claim = self.status()["claim"]
+        self.run_inbox("step", "worker", claim, "begin", "publish")
+        self.report(claim).write_text("test")
+        self.run_inbox("write", "worker", "complete", "--claim", claim, success=False)
+        self.env["IDLE_AGENT"] = "other"
+        self.run_inbox("recover", "worker", claim, "replacement", success=False)
+        self.assertEqual(self.status()["claim"], claim)
+        self.run_inbox("step", "worker", claim, "clear", "publish", "prior call stopped, result absent")
+        self.run_inbox("step", "worker", claim, "begin", "publish")
+        self.run_inbox("step", "worker", claim, "done", "publish", "receipt-1")
+        self.run_inbox("step", "worker", claim, "begin", "publish", success=False)

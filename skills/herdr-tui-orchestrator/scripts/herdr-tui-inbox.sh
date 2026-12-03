@@ -16,6 +16,9 @@
 #       --needs TEXT          decision or dependency that would unblock you
 #       --rev SHA             tested revision (default: HEAD of the current worktree)
 #   herdr-tui-inbox.sh reopen <state-dir> <worker> [reason] [--agent NAME]
+#   herdr-tui-inbox.sh recover <state-dir> <task> <observed-claim> <replacement-agent>
+#   herdr-tui-inbox.sh arm <state-dir> <task> <claim> <worktree> <parent-workspace> <kind> -- [harness flags ...]
+#   herdr-tui-inbox.sh step <state-dir> <task> <claim> <begin|done|clear> <step-id> [evidence]
 #   herdr-tui-inbox.sh read   <state-dir> [--all]
 #   herdr-tui-inbox.sh tail   <state-dir> [worker ...] [-n LINES]
 #   herdr-tui-inbox.sh watch  <state-dir> [--detach] [--interval SEC] [--stall-min MIN] [--each] [--max-hours H]
@@ -59,8 +62,9 @@ roster_orchestrator() { jq -r '.orchestrator' "$1/status/roster.json"; }
 # Prints the agent's herdr agent_status, or "missing" if herdr cannot find it.
 agent_status() {
   local j
-  j=$(herdr agent get "$1" 2>/dev/null) || { echo missing; return; }
-  jq -r '.result.agent.agent_status // "unknown"' <<<"$j" 2>/dev/null || echo unknown
+  j=$(herdr agent get "$1" 2>&1) || :
+  jq -er 'if .error.code == "agent_not_found" then "missing" else .result.agent.agent_status // "unknown" end' \
+    <<<"$j" 2>/dev/null || echo unknown
 }
 
 settled() { case $1 in idle|done) return 0 ;; *) return 1 ;; esac; }
@@ -79,6 +83,7 @@ status_problems() {
   w=$(jq -r '.worker' <<<"$json")
   st=$(jq -r '.state' <<<"$json")
   [ "$st" = complete ] || echo "state=$st"
+  jq -r '(.steps // {}) | to_entries[] | select(.value.state != "done") | "unresolved step: " + .key' <<<"$json"
   jq -r '.pending[]? | "pending: " + .' <<<"$json"
   jq -r '.checks // {} | to_entries[] | select(.value == "pending" or .value == "fail") | "check \(.key)=\(.value)"' <<<"$json"
   jq -r '.needs // empty | "needs: " + .' <<<"$json"
@@ -142,6 +147,7 @@ build_status() {
     | {worker: $w, state: $s, claim: $p.claim, agent: ($p.agent // $w),
        rev: (if $rev == "" then ($p.rev // "") else $rev end),
        worktree: (if $top == "" or $s == "reopened" then ($p.worktree // "") else $top end),
+       steps: ($p.steps // {}), recovered_from: $p.recovered_from, recovery: $p.recovery,
        checks: ((if $reset == 1 then {} else ($p.checks // {}) end) + $checks),
        pending: (if $pending == null then ($p.pending // []) else $pending end),
        needs: (if $needs == "" then null else $needs end),
@@ -162,8 +168,9 @@ new_claim() {
   claim=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
   mkdir -p "$dir/tasks/$worker" "$dir/reports/$worker"
   json=$(cd / && build_status "$dir" "$worker" "$state" "$reason" "" "" '{}' '[]' 1)
-  json=$(jq --arg claim "$claim" --arg agent "$agent" \
-    '.claim = $claim | .agent = $agent | .rev = "" | .worktree = ""' <<<"$json")
+  json=$(jq --arg claim "$claim" --arg agent "$agent" --arg previous "${6:-}" \
+    '.claim = $claim | .agent = $agent | .recovered_from = $previous | .rev = "" | .worktree = ""
+     | if $previous == "" then .recovery = null elif .recovery then .recovery.count += 1 else . end' <<<"$json")
   save_status "$dir" "$json"
   echo "$claim"
 }
@@ -247,6 +254,71 @@ cmd_reopen() {
   fi
   agent=$(jq -r '.agent // .worker' "$dir/status/$w.json")
   new_claim "$dir" "$w" reopened "$reason" "${5:-$agent}"
+}
+
+cmd_recover() {
+  [ $# -eq 4 ] || usage
+  local dir=$1 task=$2 observed=$3 replacement=$4 json agent
+  valid_name "$task"
+  valid_name "$replacement"
+  [ -n "$observed" ] || die "recovery requires a claim"
+  json=$(cat "$dir/status/$task.json")
+  agent=$(jq -r '.agent // .worker' <<<"$json")
+  if [ "$observed" = "$(jq -r '.recovered_from // ""' <<<"$json")" ] && [ "$replacement" = "$agent" ]; then
+    jq -r '.claim' <<<"$json"
+    return
+  fi
+  [ "$observed" = "$(jq -r .claim <<<"$json")" ] || die "assignment changed; read current status"
+  [ "$(jq -r .state <<<"$json")" != complete ] || die "task already completed"
+  [ "$agent" != "$replacement" ] || die "use a fresh replacement agent"
+  [ "$(agent_status "$agent")" = missing ] || die "original agent absence is unconfirmed"
+  [ "$(agent_status "$replacement")" = missing ] || die "replacement name is unavailable"
+  atomic_write "$dir/tasks/$task/$observed.status.json" <<<"$json"
+  new_claim "$dir" "$task" reopened "recover $agent" "$replacement" "$observed"
+}
+
+cmd_arm() {
+  [ $# -ge 7 ] && [ "$7" = -- ] || usage
+  local dir=$1 task=$2 claim=$3 tree parent=$5 kind=$6 revision
+  valid_name "$task"
+  [ -n "$claim" ] && [ "$claim" = "$(jq -r .claim "$dir/status/$task.json")" ] || die "claim mismatch"
+  [ -s "$dir/tasks/$task/$claim.md" ] || die "write the handoff before dispatch"
+  tree=$(git -C "$4" rev-parse --show-toplevel)
+  revision=$(git -C "$tree" rev-parse HEAD)
+  shift 7
+  jq --arg tree "$tree" --arg revision "$revision" --arg parent "$parent" --arg kind "$kind" \
+    '.recovery = {tree:$tree, revision:$revision, parent:$parent, kind:$kind, flags:$ARGS.positional,
+                  original_claim:.claim, original_agent:(.agent // .worker), count:0}' \
+    --args -- "$@" <"$dir/status/$task.json" | atomic_write "$dir/status/$task.json"
+}
+
+cmd_step() {
+  [ $# -ge 5 ] && [ $# -le 6 ] || usage
+  local dir=$1 task=$2 claim=$3 action=$4 step=$5 evidence=${6:-} json prev state
+  valid_name "$task"
+  valid_name "$step"
+  json=$(cat "$dir/status/$task.json")
+  [ -n "$claim" ] && [ "$claim" = "$(jq -r .claim <<<"$json")" ] || die "claim mismatch for $task"
+  [ "$(jq -r .state <<<"$json")" != complete ] || die "assignment is already complete"
+  prev=$(jq -r --arg step "$step" '.steps[$step].state // "new"' <<<"$json")
+  case "$action" in
+    begin)
+      case "$prev" in
+        done) echo "already done: $step"; return 10 ;;
+        started) echo "reconcile before retry: $step"; return 11 ;;
+      esac
+      state=started ;;
+    done|clear)
+      [ -n "$evidence" ] || die "supply evidence for $step"
+      if [ "$prev" = done ] && [ "$action" = done ]; then return 0; fi
+      [ "$prev" = started ] || die "no outstanding operation for $step"
+      state=$action ;;
+    *) usage ;;
+  esac
+  jq --arg step "$step" --arg state "$state" --arg evidence "$evidence" --arg claim "$claim" \
+    '.steps[$step] = {state:$state, evidence:$evidence, claim:$claim} | .seq += 1' \
+    <<<"$json" | atomic_write "$dir/status/$task.json"
+  echo "$step $state"
 }
 
 format_line() {
@@ -497,6 +569,17 @@ exec @cmd or die "exec failed: $!";
       needs=$(jq -r '.needs // ""' <<<"$json")
       a=$(agent_status "$(jq -r '.agent // .worker' <<<"$json")")
       sig+="$w:$seq;"
+      local claim attempt_dir
+      claim=$(jq -r '.claim // empty' <<<"$json")
+      attempt_dir="$dir/tasks/$w"
+      if [ "$st" = reopened ] && jq -e '.recovered_from and (.recovered_from != "") and .recovery.tree' \
+          <<<"$json" >/dev/null && [ ! -f "$attempt_dir/$claim.sent" ]; then
+        all=0
+        if ! python3 "$(dirname "$0")/herdr-tui-recover.py" "$dir" "$w" "$claim"; then
+          enqueue "launch:$w:$claim" "$w replacement startup pending; watcher will retry"
+        fi
+        continue
+      fi
       # A pane held on a permission or trust prompt for two ticks.
       pane_prev_get "$w"
       if [ "$a" = blocked ] && [ "$prev_pane" = blocked ]; then
@@ -526,7 +609,15 @@ exec @cmd or die "exec failed: $!";
         fi
         if [ $(( now - idle_at )) -ge $(( stall * 60 )) ]; then
           if [ "$a" = missing ]; then
-            enqueue "missing:$w:$seq" "$w agent not found but status=$st"
+            if [ "$st" != complete ] && jq -e '.recovery.tree and (.recovery.count < 3)' <<<"$json" >/dev/null; then
+              local replacement="${w:0:18}-r-${claim:0:10}"
+              if "$0" recover "$dir" "$w" "$claim" "$replacement" >/dev/null; then
+                logp "automatically reassigned $w to $replacement"
+                idle_since_unset "$w"
+                continue
+              fi
+            fi
+            enqueue "missing:$w:$seq" "$w agent not found but status=$st; inspect handoff and recovery budget"
           else
             enqueue "stall:$w:$seq" "$w idle ${stall}m+ but status=$st (stalled, interrupted, or forgot to write status)"
           fi
@@ -603,7 +694,7 @@ main() {
   local cmd=$1
   shift
   case $cmd in
-    init|write|reopen|gate)
+    init|write|reopen|recover|arm|step|gate)
       [ $# -ge 1 ] || usage
       if [ "$cmd" = init ]; then mkdir -p "$1/status"; fi
       [ -d "$1/status" ] || die "no status dir under $1 (orchestrator runs init)"
@@ -616,6 +707,9 @@ main() {
     init) cmd_init "$@" ;;
     write) cmd_write "$@" ;;
     reopen) cmd_reopen "$@" ;;
+    recover) cmd_recover "$@" ;;
+    arm) cmd_arm "$@" ;;
+    step) cmd_step "$@" ;;
     read) cmd_read "$@" ;;
     tail) cmd_tail "$@" ;;
     watch) cmd_watch "$@" ;;

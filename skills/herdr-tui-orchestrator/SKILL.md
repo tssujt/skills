@@ -114,8 +114,9 @@ Unlike `hc run --bg`, `herdr` TUI first provisions a shell pane and then attache
   # 2. Start the selected harness in that pane with its interactive launch flags.
   # This Codex example includes the linked worktree's shared Git metadata.
   GIT_COMMON=$(git -C "$STATE_DIR/worktrees/<type>-<topic>" rev-parse --path-format=absolute --git-common-dir)
-  herdr agent start <type>-<topic> --kind codex --pane "$PANE_ID" -- --no-daemon \
-    --add-dir "$GIT_COMMON" --add-dir "$STATE_DIR/status" --add-dir "$STATE_DIR/reports" <agent-flags>
+  flags=(--no-daemon --add-dir "$GIT_COMMON" --add-dir "$STATE_DIR/status" --add-dir "$STATE_DIR/reports" <agent-flags>)
+  "$INBOX" arm "$STATE_DIR" "$TASK" "$CLAIM" "$STATE_DIR/worktrees/$TASK" "$ORCHESTRATOR_WORKSPACE" codex -- "${flags[@]}"
+  herdr agent start "$TASK" --kind codex --pane "$PANE_ID" -- "${flags[@]}"
 
   # 3. Wait briefly ONLY for startup readiness (idle; accept workspace trust prompt via send-keys enter if blocked), then submit
   herdr agent wait <type>-<topic> --until idle --timeout 30000
@@ -137,6 +138,10 @@ Unlike `hc run --bg`, `herdr` TUI first provisions a shell pane and then attache
 - **Verify every worker claim:** Verify the report for the active claim, `git status --short`, `git diff <base> --stat`, test/link/row counts, and remote SHAs before reporting completion.
 
 #### Worker reports and user updates
+
+Register the selected harness and its exact session arguments with `arm` for every new dispatch and follow-up, before prompting. Run the watcher on the same Herdr host and socket as the worker. After confirmed `agent_not_found` for the stall interval, the watcher claims an unfinished task for a replacement, provisions its own worktree and pane, launches the same harness and submits a claim-specific handoff. It can replace a worker three times per dispatch. A registry outage keeps the assignment intact. Existing unarmed assignments can be armed with their current handoff and launch arguments. A completed assignment with a missing pane goes to the coordinator for verification.
+
+The coordinator owns help requests. When `blocked --needs` arrives, arrange the dependency, prompt the appropriate worker, and relay the outcome to the requester. For an uncertain side effect, use the step evidence in the handoff before authorizing a retry.
 
 - Record the worker, acceptance checks and integrated verification owner in each handoff. For a follow-up with a settled worker, capture `CLAIM=$("$INBOX" reopen "$STATE_DIR" "$TASK" "<reason>")`. For a replacement, append `--agent "$REPLACEMENT"` to that command and use a fresh branch and worktree under the replacement's name, starting at the last verified commit. Write a new claim-specific handoff before prompting the assigned agent, then restart the watcher. Leave previous handoffs and reports in place.
 - Existing tokenless assignments keep their original commands and `reports/<worker>.md` until `reopen` issues their first claim. Before migrating a running assignment, ensure all participants use this inbox version and retire old monitors that invoke an older script or write status directly.
