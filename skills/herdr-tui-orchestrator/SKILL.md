@@ -124,11 +124,15 @@ Unlike `hc run --bg`, `herdr` TUI first provisions a shell pane and then attache
   ```
   *(For a different harness, replace the Codex launch with `herdr agent start <type>-<topic> --kind <kind> --pane "$PANE_ID" -- <harness-flags>`. Check that the worker's permissions cover its worktree, handoff, status, and report paths. Pass the exact installed path to `herdr-tui-worker/SKILL.md`. Pass `--machine "<label-or-id>"` before subcommands when targeting a saved remote SSH machine, and inline `herdr-tui-worker` rules if the remote host lacks the skill file.)*
 
-### 4. Non-Blocking Monitoring ("Release-to-Idle" Across `claude`, `omp`, `codex`, `agy`)
-- **NEVER block your turn on completion waits:** Running `herdr agent wait <name>` or `herdr pane wait-output` in a foreground tool call—**or** inside an `omp` background bash job (`bg_*` keeps `omp` stuck in `waiting on 1 job` / `working`!) or an open-FD `&` command in `codex`—locks your pane status in `working` and **blocks the user from chatting** (only use `herdr agent wait --until idle --timeout <ms>` for the brief 1–5s startup readiness step above, never `--wait` on `herdr agent prompt`).
+#### Confirm assignment startup
+
 - **Confirm each assignment before reporting startup.** `agent_prompted` acknowledges submission. After dispatching the batch, run `"$INBOX" read "$STATE_DIR" --all`. A worker's `working` update for the current claim confirms it started. Report a fresh `blocked` or `complete` at its actual stage and apply the existing completion checks. `assigned` or `reopened` with `pane=idle` means startup is unconfirmed.
 - For unconfirmed workers, inspect `herdr agent read <name> --source recent` for activity specific to the handoff, then recheck the inbox once after a few seconds. Prompt text echoed in the terminal, a busy pane alone, and a running watcher are insufficient evidence. Retry the same handoff once only if inspection establishes it was missed and the worker is ready for input and still owns the claim. Check again after the retry. If evidence remains ambiguous, report the named worker as awaiting acknowledgment and leave monitoring active. Apply the same check to follow-ups.
-- **Return to idle after the startup check.** Start the detached watcher at dispatch so ongoing work can wake you:
+
+### 4. Non-Blocking Monitoring ("Release-to-Idle" Across `claude`, `omp`, `codex`, `agy`)
+
+- Avoid foreground completion waits (`herdr agent wait <name>`, `herdr pane wait-output`, `herdr agent prompt --wait`). An `omp` background job or a `codex` shell job with open file descriptors can also keep the coordinator busy.
+- Return to idle after the bounded startup check, including when acknowledgment is pending. Use the watcher and inbox for subsequent updates.
   1. **Default: status inbox + LLM-free watcher ([herdr-tui-inbox.sh](./scripts/herdr-tui-inbox.sh)).** Start the watcher on the initialized roster at dispatch:
      ```sh
      "$INBOX" watch "$STATE_DIR" --detach            # nohup setsid, closed FDs; returns at once in every CLI
